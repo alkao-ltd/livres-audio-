@@ -3,6 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#1f6feb">
+<link rel="manifest" href="manifest.json">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>Livres audio</title>
 <script src="https://js.puter.com/v2/"></script>
 <style>
@@ -257,6 +260,11 @@ $('bClear').addEventListener('click', async function(){
   try { (await dbKeys()).forEach(function(k){ done.add(k); }); } catch(e){}
   refresh();
 })();
+
+if ('serviceWorker' in navigator){
+  navigator.serviceWorker.register('sw.js').catch(function(){});
+}
 </script>
 </body>
+                     </html>dy>
   </html>

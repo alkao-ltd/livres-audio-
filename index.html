@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Livres audio</title>
+<script src="https://js.puter.com/v2/"></script>
+<style>
+body{font-family:Arial,sans-serif;margin:0;padding:16px;background:#f4f6f8;color:#1b1f23}
+h1{font-size:22px;margin:0 0 12px}
+.card{background:#fff;border-radius:10px;padding:14px;margin-bottom:14px;box-shadow:0 1px 3px rgba(0,0,0,.1)}
+textarea{width:100%;height:160px;box-sizing:border-box;font-size:14px;padding:8px;border:1px solid #bbb;border-radius:6px}
+button{font-size:15px;padding:10px 14px;margin:4px 4px 4px 0;border:0;border-radius:6px;background:#1f6feb;color:#fff}
+button.gris{background:#6b7280}
+button.rouge{background:#c0392b}
+button:disabled{opacity:.5}
+.bar{height:14px;background:#e1e4e8;border-radius:7px;overflow:hidden;margin:8px 0}
+.bar div{height:100%;width:0;background:#2da44e}
+.ch{display:flex;justify-content:space-between;align-items:center;border-top:1px solid #eee;padding:8px 0;font-size:14px}
+#msg{font-size:14px;margin-top:8px;white-space:pre-wrap}
+</style>
+</head>
+<body>
+<h1>📚 Livres audio</h1>
+
+<div class="card">
+<b>1. Ton livre</b><br>
+<input type="file" id="fichier" accept=".txt"><br><br>
+<textarea id="texte" placeholder="Colle ici le texte de ton livre en entier..."></textarea><br>
+<button id="bPrep">Préparer le livre</button>
+<button id="bTest" class="gris">Tester la voix</button>
+</div>
+
+<div class="card">
+<b>2. Fabrication de l'audio</b>
+<div class="bar"><div id="barre"></div></div>
+<div id="etat">Aucun livre préparé.</div>
+<button id="bGo">Démarrer / Continuer</button>
+<button id="bStop" class="gris" disabled>Arrêter</button>
+<div id="msg"></div>
+</div>
+
+<div class="card">
+<b>3. Tes chapitres</b>
+<div id="liste"></div>
+</div>
+
+<div class="card">
+<button id="bClear" class="rouge">Tout effacer</button>
+</div>
+
+<script>
+var MAXC = 2800;
+var OPTIONS = {provider:'aws-polly', voice:'Lea', engine:'neural', language:'fr-FR'};
+var proj = null, done = new Set(), running = false, stopFlag = false, wake = null;
+function $(id){ return document.getElementById(id); }
+function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
+function msg(t){ $('msg').textContent = t; }
+
+function openDB(){
+  return new Promise(function(res, rej){
+    var r = indexedDB.open('livres-audio', 1);
+    r.onupgradeneeded = function(){ r.result.createObjectStore('audio'); };
+    r.onsuccess = function(){ res(r.result); };
+    r.onerror = function(){ rej(r.error); };
+  });
+}
+function idb(mode, fn){
+  return openDB().then(function(db){
+    return new Promise(function(res, rej){
+      var tx = db.transaction('audio', mode);
+      var rq = fn(tx.objectStore('audio'));
+      tx.oncomplete = function(){ res(rq ? rq.result : null); };
+      tx.onerror = function(){ rej(tx.error); };
+    });
+  });
+}
+function dbGet(k){ return idb('readonly', function(s){ return s.get(k); }); }
+function dbPut(k, v){ return idb('readwrite', function(s){ return s.put(v, k); }); }
+function dbKeys(){ return idb('readonly', function(s){ return s.getAllKeys(); }); }
+function dbClear(){ return idb('readwrite', function(s){ return s.clear(); }); }
+
+function splitSentences(t, max){
+  var parts = [], cur = '';
+  var sentences = t.match(/[^.!?…\n]+[.!?…]*\s*|\n+/g) || [t];
+  sentences.forEach(function(s){
+    if ((cur + s).length > max){
+      if (cur.trim()) parts.push(cur.trim());
+      cur = '';
+      if (s.length > max){
+        var tmp = '';
+        s.split(' ').forEach(function(x){
+          if ((tmp + ' ' + x).length > max){ parts.push(tmp.trim()); tmp = x; }
+          else { tmp += ' ' + x; }
+        });
+        cur = tmp;
+      } else { cur = s; }
+    } else { cur += s; }
+  });
+  if (cur.trim()) parts.push(cur.trim());
+  return parts.filter(function(p){ return p.length > 0; });
+}
+
+function splitChapters(text){
+  text = text.replace(/\r/g, '').trim();
+  var lines = text.split('\n'), idx = [], pos = 0;
+  lines.forEach(function(l){
+    if (l.trim().length <= 80 && /^\s*(chapitre|chapter|partie|introduction|conclusion|prologue|épilogue|epilogue)\b/i.test(l)){
+      idx.push({pos: pos, title: l.trim()});
+    }
+    pos += l.length + 1;
+  });
+  var chapters = [];
+  if (idx.length >= 2){
+    if (idx[0].pos > 200){ chapters.push({title: 'Début', texte: text.slice(0, idx[0].pos)}); }
+    idx.forEach(function(c, i){
+      var fin = i + 1 < idx.length ? idx[i + 1].pos : text.length;
+      chapters.push({title: c.title, texte: text.slice(c.pos, fin)});
+    });
+  } else {
+    splitSentences(text, 12000).forEach(function(b, i){
+      chapters.push({title: 'Partie ' + (i + 1), texte: b});
+    });
+  }
+  return chapters.map(function(c){
+    return {title: c.title, chunks: splitSentences(c.texte, MAXC)};
+  }).filter(function(c){ return c.chunks.length > 0; });
+}
+
+function save(){ try { localStorage.setItem('livres_projet', JSON.stringify(proj)); } catch(e){ msg('Impossible de sauvegarder le livre dans le téléphone.'); } }
+
+function refresh(){
+  var total = 0, ok = 0;
+  if (proj){
+    proj.chapters.forEach(function(c, i){
+      c.chunks.forEach(function(x, j){ total++; if (done.has(i + '-' + j)) ok++; });
+    });
+  }
+  $('barre').style.width = total ? (100 * ok / total) + '%' : '0';
+  $('etat').textContent = proj ? (ok + ' morceaux faits sur ' + total + ' (' + proj.chapters.length + ' chapitres)') : 'Aucun livre préparé.';
+  var h = '';
+  if (proj){
+    proj.chapters.forEach(function(c, i){
+      var f = 0;
+      c.chunks.forEach(function(x, j){ if (done.has(i + '-' + j)) f++; });
+      var fini = f === c.chunks.length;
+      h += '<div class="ch"><span>' + (i + 1) + '. ' + c.title.replace(/</g, '&lt;') + ' (' + f + '/' + c.chunks.length + ')</span>' +
+        (fini ? '<button onclick="dl(' + i + ')">Télécharger</button>' : '<span>…</span>') + '</div>';
+    });
+  }
+  $('liste').innerHTML = h || 'Rien pour le moment.';
+  $('bGo').disabled = running || !proj;
+  $('bStop').disabled = !running;
+  $('bPrep').disabled = running;
+}
+
+function errText(e){
+  if (!e) return 'erreur inconnue';
+  if (typeof e === 'string') return e;
+  if (e.message) return e.message;
+  if (e.error && e.error.message) return e.error.message;
+  try { var s = JSON.stringify(e); if (s && s !== '{}') return s; } catch(x){}
+  return 'erreur inconnue';
+}
+
+async function synthChunk(txt){
+  var audio = await puter.ai.txt2speech(txt, OPTIONS);
+  var r = await fetch(audio.src);
+  return await r.blob();
+}
+
+async function keepAwake(){
+  try { if (navigator.wakeLock) wake = await navigator.wakeLock.request('screen'); } catch(e){}
+}
+function releaseAwake(){
+  try { if (wake) wake.release(); } catch(e){}
+  wake = null;
+}
+
+async function run(){
+  if (running || !proj) return;
+  running = true; stopFlag = false; refresh(); msg('Travail en cours… garde cette page ouverte et l\'écran allumé.');
+  await keepAwake();
+  try {
+    for (var i = 0; i < proj.chapters.length; i++){
+      for (var j = 0; j < proj.chapters[i].chunks.length; j++){
+        if (stopFlag) throw new Error('Arrêté par toi.');
+        var key = i + '-' + j;
+        if (done.has(key)) continue;
+        var blob = null, lastErr = null;
+        for (var k = 0; k < 3 && !blob; k++){
+          try { blob = await synthChunk(proj.chapters[i].chunks[j]); }
+          catch(e){ lastErr = e; await sleep(2000); }
+        }
+        if (!blob) throw new Error(errText(lastErr));
+        await dbPut(key, blob);
+        done.add(key);
+        refresh();
+      }
+    }
+    msg('Terminé ! Télécharge tes chapitres ci-dessous.');
+  } catch(e){
+    msg('Arrêt : ' + errText(e) + '\nSi c\'est une limite, reviens plus tard et appuie sur Continuer. Ce qui est déjà fait est gardé.');
+  } finally {
+    running = false; releaseAwake(); refresh();
+  }
+}
+
+async function dl(i){
+  try {
+    var parts = [];
+    for (var j = 0; j < proj.chapters[i].chunks.length; j++){ parts.push(await dbGet(i + '-' + j)); }
+    var blob = new Blob(parts, {type: 'audio/mpeg'});
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'chapitre-' + String(i + 1).padStart(2, '0') + '.mp3';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(function(){ URL.revokeObjectURL(a.href); }, 60000);
+  } catch(e){ msg('Téléchargement impossible : ' + errText(e)); }
+}
+
+$('fichier').addEventListener('change', function(ev){
+  var f = ev.target.files[0]; if (!f) return;
+  var r = new FileReader();
+  r.onload = function(){ $('texte').value = r.result; msg('Fichier chargé. Appuie sur « Préparer le livre ».'); };
+  r.readAsText(f);
+});
+
+$('bPrep').addEventListener('click', async function(){
+  var t = $('texte').value.trim();
+  if (t.length < 20){ msg('Colle d\'abord le texte du livre.'); return; }
+  if (proj && !confirm('Remplacer le livre actuel ? Les audios déjà faits seront effacés.')) return;
+  await dbClear(); done = new Set();
+  proj = {chapters: splitChapters(t)};
+  save(); refresh();
+  msg('Livre prêt : ' + proj.chapters.length + ' chapitres. Appuie sur « Démarrer / Continuer ».');
+});
+
+$('bTest').addEventListener('click', async function(){
+  msg('Test de la voix…');
+  try {
+    var a = await puter.ai.txt2speech('Bonjour, voici un test de la voix en français.', OPTIONS);
+    a.play(); msg('Si tu entends la voix, tout est bon.');
+  } catch(e){ msg('Test échoué : ' + errText(e)); }
+});
+
+$('bGo').addEventListener('click', run);
+$('bStop').addEventListener('click', function(){ stopFlag = true; msg('Arrêt demandé, fin du morceau en cours…'); });
+$('bClear').addEventListener('click', async function(){
+  if (!confirm('Tout effacer (livre et audios) ?')) return;
+  await dbClear(); localStorage.removeItem('livres_projet');
+  proj = null; done = new Set(); $('texte').value = ''; msg(''); refresh();
+});
+
+(async function(){
+  try { proj = JSON.parse(localStorage.getItem('livres_projet') || 'null'); } catch(e){ proj = null; }
+  try { (await dbKeys()).forEach(function(k){ done.add(k); }); } catch(e){}
+  refresh();
+})();
+</script>
+</body>
+  </html>

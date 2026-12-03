@@ -8,6 +8,7 @@
 <link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>Livres audio</title>
 <script src="https://js.puter.com/v2/"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 <style>
 body{font-family:Arial,sans-serif;margin:0;padding:16px;background:#f4f6f8;color:#1b1f23}
 h1{font-size:22px;margin:0 0 12px}
@@ -28,8 +29,8 @@ button:disabled{opacity:.5}
 
 <div class="card">
 <b>1. Ton livre</b><br>
-<input type="file" id="fichier" accept=".txt"><br><br>
-<textarea id="texte" placeholder="Colle ici le texte de ton livre en entier..."></textarea><br>
+<input type="file" id="fichier" accept=".pdf,.txt"><br><br>
+<textarea id="texte" placeholder="Ou colle ici le texte du livre..."></textarea><br>
 <button id="bPrep">Préparer le livre</button>
 <button id="bTest" class="gris">Tester la voix</button>
 </div>
@@ -53,9 +54,10 @@ button:disabled{opacity:.5}
 </div>
 
 <script>
+if (window.pdfjsLib) pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
 var MAXC = 2800;
 var OPTIONS = {provider:'aws-polly', voice:'Lea', engine:'neural', language:'fr-FR'};
-var proj = null, done = new Set(), running = false, stopFlag = false, wake = null;
+var proj = null, done = new Set(), running = false, stopFlag = false, wake = null, texteLivre = '';
 function $(id){ return document.getElementById(id); }
 function sleep(ms){ return new Promise(function(r){ setTimeout(r, ms); }); }
 function msg(t){ $('msg').textContent = t; }
@@ -222,16 +224,38 @@ async function dl(i){
   } catch(e){ msg('Téléchargement impossible : ' + errText(e)); }
 }
 
-$('fichier').addEventListener('change', function(ev){
+async function lirePDF(file){
+  var data = new Uint8Array(await file.arrayBuffer());
+  var pdf = await pdfjsLib.getDocument({data: data}).promise;
+  var out = [];
+  for (var p = 1; p <= pdf.numPages; p++){
+    msg('Lecture du PDF : page ' + p + ' sur ' + pdf.numPages + '…');
+    var page = await pdf.getPage(p);
+    var c = await page.getTextContent();
+    out.push(c.items.map(function(it){ return it.str + (it.hasEOL ? '\n' : ' '); }).join(''));
+  }
+  return out.join('\n');
+}
+
+$('fichier').addEventListener('change', async function(ev){
   var f = ev.target.files[0]; if (!f) return;
-  var r = new FileReader();
-  r.onload = function(){ $('texte').value = r.result; msg('Fichier chargé. Appuie sur « Préparer le livre ».'); };
-  r.readAsText(f);
+  try {
+    if (/\.pdf$/i.test(f.name)){
+      texteLivre = await lirePDF(f);
+      $('texte').value = '(Livre PDF chargé : ' + texteLivre.length + ' caractères)';
+      msg('PDF lu. Appuie sur « Préparer le livre ».');
+    } else {
+      var r = new FileReader();
+      r.onload = function(){ texteLivre = r.result; $('texte').value = r.result.slice(0, 2000) + '…'; msg('Fichier chargé. Appuie sur « Préparer le livre ».'); };
+      r.readAsText(f);
+    }
+  } catch(e){ msg('Lecture impossible : ' + errText(e)); }
 });
 
 $('bPrep').addEventListener('click', async function(){
-  var t = $('texte').value.trim();
-  if (t.length < 20){ msg('Colle d\'abord le texte du livre.'); return; }
+  var t = texteLivre || $('texte').value.trim();
+  if (t.length < 20){ msg('Charge d\'abord ton livre (PDF ou texte).'); return; }
+  if (t.length < 500 && texteLivre === ''){ msg('Le texte est trop court.'); return; }
   if (proj && !confirm('Remplacer le livre actuel ? Les audios déjà faits seront effacés.')) return;
   await dbClear(); done = new Set();
   proj = {chapters: splitChapters(t)};
@@ -252,7 +276,7 @@ $('bStop').addEventListener('click', function(){ stopFlag = true; msg('Arrêt de
 $('bClear').addEventListener('click', async function(){
   if (!confirm('Tout effacer (livre et audios) ?')) return;
   await dbClear(); localStorage.removeItem('livres_projet');
-  proj = null; done = new Set(); $('texte').value = ''; msg(''); refresh();
+  proj = null; done = new Set(); texteLivre = ''; $('texte').value = ''; msg(''); refresh();
 });
 
 (async function(){
@@ -266,5 +290,4 @@ if ('serviceWorker' in navigator){
 }
 </script>
 </body>
-                     </html>dy>
-  </html>
+                </html>
